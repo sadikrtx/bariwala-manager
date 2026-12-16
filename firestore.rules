@@ -1,0 +1,76 @@
+rules_version = '2';
+
+// Bariwala Manager — ownerId-ভিত্তিক কঠোর rules
+// মূল নিয়ম: এক মালিক অন্য মালিকের ডেটা কোনোভাবেই দেখতে/বদলাতে পারবে না।
+// Super Admin-ও মালিকের হিসাব (ভাড়া/বাকি/ভাড়াটিয়া) দেখতে পারবে না —
+// শুধু subscriptions/users-এর প্ল্যান-সংক্রান্ত তথ্য।
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+    function isOwner(ownerId) {
+      return signedIn() && request.auth.uid == ownerId;
+    }
+    function isSuperAdmin() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/config/admins)
+        && request.auth.uid in get(/databases/$(database)/documents/config/admins).data.uids;
+    }
+
+    // মালিকের প্রোফাইল ও প্ল্যানের অবস্থা
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isSuperAdmin();
+      allow create: if isOwner(uid);
+      // প্ল্যানের ফিল্ড (plan, planExpiresAt) মালিক নিজে বদলাতে পারবে না —
+      // শুধু PayVerify ওয়েবহুক (server) বা Super Admin।
+      allow update: if isSuperAdmin()
+        || (isOwner(uid)
+            && !request.resource.data.diff(resource.data).affectedKeys()
+                 .hasAny(['plan', 'planExpiresAt', 'smsCredit']));
+      allow delete: if false;
+    }
+
+    // মালিকের সব হিসাবের ডেটা: properties, units, tenants, occupancies,
+    // bills, payments, expenses, notices, settings, auditLogs
+    // প্রতিটা ডকুমেন্টে ownerId থাকতে হবে।
+    match /{collection}/{docId} {
+      allow read: if collection in [
+          'properties', 'units', 'tenants', 'occupancies', 'bills',
+          'payments', 'expenses', 'notices', 'settings', 'auditLogs'
+        ] && isOwner(resource.data.ownerId);
+      // auditLogs মুছা/বদলানো যাবে না — তাই delete/update তালিকায় নেই
+      allow delete: if collection in [
+          'properties', 'units', 'tenants', 'occupancies', 'bills',
+          'payments', 'expenses', 'notices', 'settings'
+        ] && isOwner(resource.data.ownerId);
+      allow create: if collection in [
+          'properties', 'units', 'tenants', 'occupancies', 'bills',
+          'payments', 'expenses', 'notices', 'settings', 'auditLogs'
+        ] && isOwner(request.resource.data.ownerId);
+      allow update: if collection in [
+          'properties', 'units', 'tenants', 'occupancies', 'bills',
+          'payments', 'expenses', 'notices', 'settings'
+        ] && isOwner(resource.data.ownerId)
+        && request.resource.data.ownerId == resource.data.ownerId;
+    }
+
+    // প্ল্যান/সাবস্ক্রিপশন — লেখা শুধু server (ওয়েবহুক) বা Super Admin
+    match /subscriptions/{docId} {
+      allow read: if isOwner(resource.data.ownerId) || isSuperAdmin();
+      allow write: if isSuperAdmin();
+    }
+
+    // Super Admin তালিকা — Console থেকে হাতে বানাতে হবে
+    match /config/admins {
+      allow read: if isSuperAdmin();
+      allow write: if false;
+    }
+
+    // বাকি সব বন্ধ
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
